@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -26,13 +27,14 @@ describe('release workflows', () => {
     const checkout = steps(wf).find((s) => String(s.uses).startsWith('actions/checkout@'));
     // npm provenance attests the run's own commit; checking anything else out would lie.
     expect(checkout.with?.ref).toBeUndefined();
-    expect(wf.permissions['id-token']).toBe('write');
+    expect(wf.jobs.publish.permissions['id-token']).toBe('write');
     expect(wf.jobs.publish.environment).toBe('production');
   });
 
   it('keeps publishing out of the Release workflow', () => {
     const wf = load('.github/workflows/release.yml');
     expect(wf.permissions['id-token']).toBeUndefined();
+    expect(wf.jobs.release.permissions).toBeUndefined();
     expect(text('.github/workflows/release.yml')).not.toMatch(/scripts\/release\.mjs/);
     // "Re-run jobs" replays the dispatch SHA; the line's tip is what an earlier attempt bumped.
     const checkout = steps(wf).find((s) => String(s.uses).startsWith('actions/checkout@'));
@@ -90,6 +92,122 @@ describe('release workflows', () => {
     expect(summary?.if).toBe("always() && steps.decide.outputs.publish != ''");
     expect(summary?.run).toContain('Nightly NOT published');
     expect(summary?.run).toContain('nothing published');
+  });
+});
+
+describe('npm trusted publishing', () => {
+  const all = readdirSync(new URL('.github/workflows/', root)).filter((f) => f.endsWith('.yml'));
+
+  it('hands no workflow an npm token', () => {
+    for (const file of all) {
+      expect(text(`.github/workflows/${file}`), file).not.toMatch(/NODE_AUTH_TOKEN|NPM_\w*TOKEN/);
+    }
+  });
+
+  it('lets only the nightly and release workflows mint an npm identity', () => {
+    // npm trusts a workflow FILE, whatever branch it runs from: a publish path in a workflow that
+    // runs pull request code would let anyone who can push a branch publish any version or tag.
+    const publishers = all.filter((file) => {
+      const wf = load(`.github/workflows/${file}`);
+      return steps(wf).some((s) => /release-snapshot\.mjs|release\.mts|npm (?:stage )?publish/.test(String(s.run)));
+    });
+    expect(publishers).toEqual(['nightly.yml', 'release-publish.yml']);
+    for (const file of publishers) {
+      const { on } = load(`.github/workflows/${file}`);
+      expect(Object.keys(on), file).not.toContain('pull_request');
+      expect(on.push?.branches, file).toBeUndefined();
+    }
+  });
+
+  it('gives ci.yml no publish job, no OIDC identity and no write permission', () => {
+    const wf = load('.github/workflows/ci.yml');
+    expect(Object.keys(wf.jobs)).not.toContain('publish-snapshot');
+    for (const [id, job] of Object.entries(wf.jobs as Record<string, any>)) {
+      expect(Object.values(job.permissions ?? {}), id).not.toContain('write');
+    }
+    expect(text('.github/workflows/ci.yml')).not.toMatch(/id-token|write-all|registry-url|NPM_PUBLISH/);
+  });
+
+  it('publishes nightlies with OIDC from its own environment, unless the kill switch is set', () => {
+    const { permissions, environment, steps: jobSteps } = load('.github/workflows/nightly.yml').jobs.nightly;
+    // npm matches the environment name, and its branch policy is what keeps other branches out.
+    expect(environment).toBe('nightly');
+    expect(permissions['id-token']).toBe('write');
+    const publish = jobSteps.find((s: any) => String(s.run).includes('release-snapshot.mjs'));
+    expect(publish.env.DRY_RUN_FLAG).toBe("${{ vars.NPM_PUBLISH_NIGHTLY == 'false' && '--dry-run' || '' }}");
+    expect(publish.run).toBe('node scripts/release-snapshot.mjs ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}');
+  });
+});
+
+describe('workflow hardening', () => {
+  const all = readdirSync(new URL('.github/workflows/', root)).filter((f) => /\.ya?ml$/.test(f));
+  const expectPinned = (rel: string) => {
+    for (const line of text(rel).match(/^\s*(?:- )?uses: \S+@.*$/gm) ?? []) expect(line, rel).toMatch(/@[0-9a-f]{40} # \S+/);
+  };
+  /** Jobs that can reach a secret, an environment or a write token. */
+  const privileged = () =>
+    all.flatMap((file) => {
+      const wf = load(`.github/workflows/${file}`);
+      return Object.entries(wf.jobs as Record<string, any>)
+        .filter(([, job]) => job.environment || Object.values(job.permissions ?? {}).includes('write') || /secrets\s*[.[]/.test(JSON.stringify(job)))
+        .map(([id, job]) => ({ file, wf, id, job }));
+    });
+
+  it.each(all)('%s: read-only by default, secrets behind an environment, actions pinned', (file) => {
+    const wf = load(`.github/workflows/${file}`);
+    expect(wf.permissions).toEqual({ contents: 'read' });
+    // `workflow_run` hands a privileged token to a run a pull request started.
+    expect(Object.keys(wf.on)).not.toContain('workflow_run');
+    expect(Object.keys(wf.on)).not.toContain('pull_request_target');
+    for (const [id, job] of Object.entries(wf.jobs as Record<string, any>)) {
+      // A repository secret is readable by an edited workflow on any branch; an environment's is not.
+      if (/secrets\s*[.[](?!GITHUB_TOKEN)/.test(JSON.stringify(job))) expect(job.environment, id).toBeTruthy();
+    }
+    expectPinned(`.github/workflows/${file}`);
+  });
+
+  it('pins the actions composite actions use', () => {
+    const dir = new URL('.github/actions/', root);
+    const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((f) => /(^|[\\/])action\.ya?ml$/.test(f)) : [];
+    for (const file of files) expectPinned(`.github/actions/${file}`);
+  });
+
+  it('passes expressions to privileged scripts through env, never inline', () => {
+    for (const { file, id, job } of privileged()) {
+      for (const step of job.steps) expect(`${step.run ?? ''}${step.with?.script ?? ''}`, `${file} ${id}: ${step.name}`).not.toContain('${{');
+    }
+  });
+
+  it('gives every script a privileged job runs the workflow owners', () => {
+    const owners = '@open-mercato/deploy-admins';
+    const rules = text('.github/CODEOWNERS').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/\s+/));
+    // Every rule is an anchored path; the last match wins.
+    const ownersOf = (path: string) => rules.filter(([p]) => `/${path}`.startsWith(p!)).at(-1)?.slice(1).join(' ');
+    const paths = new Set(['.github/workflows/ci.yml', '.github/actions/x/action.yml', '.github/CODEOWNERS', 'scripts/lib/github.mts', 'packages/cezar/src/release/stable.ts']);
+    for (const { wf, job } of privileged()) {
+      for (const step of job.steps) {
+        const cwd = String(step['working-directory'] ?? '').replace(/\$\{\{ env\.(\w+) \}\}/, (_, name) => wf.env[name]);
+        for (const [script] of String(step.run ?? '').matchAll(/[\w./-]*\bscripts\/[\w./-]+\.(?:m?[jt]s|sh|swift)\b/g)) paths.add(posix.join(cwd, script));
+      }
+    }
+    expect(paths).toContain('packages/desktop/scripts/desktop-release-gates.mjs');
+    expect(paths).toContain('packages/mobile/scripts/check-release.mjs');
+    for (const path of paths) expect(ownersOf(path), path).toBe(owners);
+  });
+
+  it('starts no release or publish job in a fork', () => {
+    for (const [file, id] of [['release.yml', 'release'], ['release-cut.yml', 'cut'], ['release-publish.yml', 'publish'], ['desktop-release.yml', 'prepare'], ['mobile-release.yml', 'version']] as const) {
+      expect(String(load(`.github/workflows/${file}`).jobs[id].if), file).toContain('!github.event.repository.fork');
+    }
+  });
+
+  it('keeps the release App key on main and the release lines', () => {
+    for (const [file, ids] of [['release.yml', ['release']], ['release-cut.yml', ['cut']], ['backport.yml', ['queue', 'backport']]] as const) {
+      const { jobs } = load(`.github/workflows/${file}`);
+      for (const id of ids) expect(jobs[id].environment).toEqual({ name: 'release-automation', deployment: false });
+    }
+    // The environment refuses other branches, so a merge into one must skip instead of failing.
+    expect(String(load('.github/workflows/backport.yml').jobs.queue.if)).toMatch(/base\.ref == 'main' \|\|\s+startsWith\(github\.event\.pull_request\.base\.ref, 'release\/v'\)/);
   });
 });
 
