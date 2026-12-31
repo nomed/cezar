@@ -10,6 +10,10 @@ At runtime: `om-setup-agent-pipeline` copies this file into the repository at `.
 - **Minimum `gh` version: 2.82.1** (released 2025-10-22). Older clients abort every label, assignee, and title/body edit on the retired Projects (classic) API — see the next section. **auth-check** warns when the installed client is older.
 - All operations accept an optional `{repo}` (`owner/name`); when omitted, `gh` infers it from the current checkout's git remote. Pass `--repo {owner}/{repo}` explicitly whenever a skill operates on a repository other than the current one.
 
+### Cross-repository coordination
+
+When the governing instructions authorize it, both implementers and Product Owners may discover and submit work requests in repositories accessible to their current GitHub identity. No additional repository list is necessary; effective permissions and destination visibility govern. Use the existing explicit repository argument for search, read, create-issue and issue comments; re-read the resulting issue and link both sides. A handoff is an intake request, not permission to set foreign execution, readiness, approval, dispatch or merge labels. Preserve the target's native work-item rules and use a separate target-native task for implementation. On denial, report the target and operation without credential fallback. See [cross-repository handoff qualification](../specs/2026-12-31-cross-repository-handoff.md).
+
 ### Projects (classic) deprecation — the failure that silently leaves a PR unlabeled
 
 GitHub [sunset Projects (classic)](https://github.blog/changelog/2024-05-23-sunset-notice-projects-classic/), and its GraphQL fields (`repository.pullRequest.projectCards`, `repository.issue.projectCards`, `organization.projects`) now answer with an error instead of data. `gh pr edit` and `gh issue edit` reach the API through GraphQL and, on clients older than 2.82.1, request those retired fields **unconditionally** — no `--add-project` flag involved. `gh` treats the error as fatal, so the command exits non-zero **before applying the edit**, printing only:
