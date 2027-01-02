@@ -6,6 +6,8 @@ This file documents how work flows from ticket to merged PR in this repository. 
 
 Work enters through two paths: a free-form task brief handed to an agent, or a filed ticket. Both converge on the same review loop, the same validation gate, and the same merge gates.
 
+For adopters requesting Integration First, the [native queue reconciliation specification](.ai/specs/2026-12-31-integration-first.md) defines the candidate scheduling and qualification contract. It does not alter this repository's current merge permissions or activate runtime behavior.
+
 ## Roles
 
 - **Author** — the human or agent who writes the change. Owns the ticket from claim to a merge-ready PR.
